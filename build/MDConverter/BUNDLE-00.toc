@@ -1,0 +1,3 @@
+([('MDConverter',
+   '/Users/andrey/Desktop/Claude_Copilot/Projects/Markdown/dist/MDConverter',
+   'EXECUTABLE')],)

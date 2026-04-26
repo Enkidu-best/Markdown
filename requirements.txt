@@ -1,0 +1,11 @@
+python-docx==1.1.2
+html2text==2024.2.26
+striprtf==0.0.26
+odfpy==1.4.1
+pdfminer.six==20231228
+ebooklib==0.18
+pandas==2.2.3
+openpyxl==3.1.5
+tabulate==0.9.0
+tkinterdnd2==0.3.0
+pyinstaller==6.11.1
