@@ -111,3 +111,10 @@ For every converted file, the Markdown output is saved in a `MarkDown` subfolder
 | `No module named 'docx'` | Run `pip install python-docx` |
 | App window doesn't open | Ensure `tkinter` is installed — on Linux: `sudo apt install python3-tk` |
 | PyInstaller build fails | Make sure all dependencies are installed: `pip install -r requirements.txt` |
+
+## Интерфейс «Студия» (0.1.1)
+
+В режиме **Theme** можно выбрать **System**, **Light** или **Dark** без сброса очереди и журнала. Начальная тема следует за системой. Кнопки и основной текст используют компактные размеры «Студии»; формат Markdown не изменился.
+
+Проверка с временными тестовыми данными: `python tests/check_studio.py`.
+Для сборки без замены рабочего пакета запустите `python build.py --output-dir <выходная-папка> --work-dir <временная-папка>`.

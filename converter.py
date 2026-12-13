@@ -4,14 +4,16 @@ Entry point: python converter.py
 """
 
 import os
+import re
 import sys
 import queue
 import threading
-import platform
 import subprocess
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
+
+from studio_tk import SPACING, TYPE_SIZE, palette
 
 # ---------------------------------------------------------------------------
 # Drag-and-drop support (optional — gracefully disabled if not installed)
@@ -35,21 +37,40 @@ FILE_DIALOG_FILTER = [
 ]
 
 # ---------------------------------------------------------------------------
-# Color palette
+# Shared Studio roles; warning is the local log semantic.
 # ---------------------------------------------------------------------------
-C_BG        = "#1E1E2E"   # main window background
-C_SURFACE   = "#2A2A3E"   # panels / widgets
-C_DEEP      = "#1A1A2E"   # deepest surface (log)
-C_ACCENT    = "#7C6AF7"   # primary accent (purple)
-C_ACCENT_H  = "#9B8BFF"   # accent hover
-C_SUCCESS   = "#50FA7B"   # green
-C_WARNING   = "#FFB86C"   # orange
-C_ERROR     = "#FF5555"   # red
-C_TEXT      = "#CDD6F4"   # primary text
-C_MUTED     = "#6E6E8E"   # secondary text / labels
+S4, S8, S12, S16, S24, S32 = SPACING
+THEMES = ("System", "Light", "Dark")
+VERSION = "0.1.0"
 
-# Pick best available font family for the current platform
-def _ui_font(size: int = 10, weight: str = "normal") -> tuple:
+
+def _system_dark(root):
+    if sys.platform == "darwin":
+        try:
+            return bool(int(root.tk.call("tk::unsupported::MacWindowStyle", "isdark", ".")))
+        except (tk.TclError, ValueError):
+            try:
+                mode = subprocess.run(
+                    ["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1,
+                    text=True, check=False,
+                )
+                return mode.stdout.strip() == "Dark"
+            except (OSError, subprocess.SubprocessError):
+                return False
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+                return winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0
+        except OSError:
+            return False
+    return "dark" in os.environ.get("GTK_THEME", "").lower()
+
+
+# Compact Studio typography without resizing the window or changing system scaling.
+def _ui_font(size: int = TYPE_SIZE["body"], weight: str = "normal") -> tuple:
     if sys.platform == "win32":
         family = "Segoe UI"
     elif sys.platform == "darwin":
@@ -57,6 +78,41 @@ def _ui_font(size: int = 10, weight: str = "normal") -> tuple:
     else:
         family = "Arial"
     return (family, size, weight)
+
+
+def _resource_path(*parts) -> Path:
+    """Resolve a file from the project directory or a PyInstaller bundle."""
+    if getattr(sys, "_MEIPASS", None):
+        candidate = Path(sys._MEIPASS).joinpath(*parts)
+        if candidate.exists():
+            return candidate
+    candidate = Path(__file__).resolve().parent.joinpath(*parts)
+    if candidate.exists():
+        return candidate
+    return Path(*parts)
+
+
+def _apply_app_icon(root: tk.Tk):
+    """Set an app icon for the window, preferring a bundled PNG image."""
+    candidates = []
+    png_icon = _resource_path("assets", "icon.png")
+    if png_icon.exists():
+        candidates.append(png_icon)
+
+    for candidate in candidates:
+        try:
+            photo = tk.PhotoImage(file=str(candidate))
+            root.iconphoto(True, photo)
+            root._app_icon = photo
+            return photo
+        except Exception:
+            continue
+
+    try:
+        root.iconbitmap(default=str(_resource_path("assets", "icon.ico")))
+    except Exception:
+        pass
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -170,18 +226,56 @@ def convert_odt(path: Path) -> str:
     return "\n".join(lines)
 
 
+_CID_RE = re.compile(r"\(cid:\d+\)")
+
+
+def _pdf_text_quality(text: str):
+    """
+    Judge whether extracted PDF text is actually usable.
+
+    Returns None if the text is fine, otherwise a human-readable reason string
+    explaining why the file should be skipped (no .md written).
+
+    Two failure modes are caught:
+      * empty            — no text layer at all (scanned / image-only PDF)
+      * (cid:NN) garbage — the fonts have no Unicode (ToUnicode) mapping, so
+                           pdfminer emits '(cid:42)(cid:17)…' placeholder tokens
+                           instead of real characters. Writing that out produces
+                           unreadable junk, so we treat it like a scanned PDF.
+    """
+    if not text.strip():
+        return "no extractable text layer (scanned or image-only PDF)"
+
+    cid_count = len(_CID_RE.findall(text))
+    if cid_count:
+        # Count readable characters left once the cid placeholders are removed.
+        readable = _CID_RE.sub("", text)
+        readable_alnum = sum(ch.isalnum() for ch in readable)
+        # If placeholders rival or outnumber the real characters, the text layer
+        # is effectively unmapped — nothing meaningful can be recovered.
+        if cid_count > max(5, readable_alnum):
+            return ("text is not extractable — the PDF's fonts have no Unicode "
+                    "mapping (cid-encoded); output would be unreadable")
+    return None
+
+
 def convert_pdf(path: Path) -> tuple:
     """
     Extract text from a text-based PDF via pdfminer.six.
-    Returns (text, possibly_scanned).
-    text is None when nothing was extracted (scanned/image-only PDF).
+    Returns (text, note).
+      * text is None  → skip the file; note is the reason (string).
+      * text is str   → note is None, or a non-fatal warning string.
     """
     from pdfminer.high_level import extract_text as pdf_extract
     from pdfminer.layout import LAParams
     text = pdf_extract(str(path), laparams=LAParams()) or ""
 
-    if not text.strip():
-        return None, True  # no text layer at all
+    reason = _pdf_text_quality(text)
+    if reason:
+        return None, reason
+
+    # Drop any stray cid placeholders so they never leak into good output.
+    text = _CID_RE.sub("", text)
 
     # Heuristic: very few chars per page → likely mostly scanned
     try:
@@ -189,8 +283,9 @@ def convert_pdf(path: Path) -> tuple:
         page_count = sum(1 for _ in extract_pages(str(path)))
     except Exception:
         page_count = 1
-    possibly_scanned = len(text.strip()) < page_count * 50
-    return text, possibly_scanned
+    if len(text.strip()) < page_count * 50:
+        return text, "possibly scanned PDF, text may be incomplete"
+    return text, None
 
 
 def convert_epub(path: Path) -> str:
@@ -306,12 +401,13 @@ def convert_file(path: Path) -> tuple:
     elif ext == ".odt":
         text = convert_odt(path)
     elif ext == ".pdf":
-        text, possibly_scanned = convert_pdf(path)
+        text, note = convert_pdf(path)
         if text is None:
-            # No text layer at all — skip without writing a file
-            return "skipped_pdf", None
-        if possibly_scanned:
-            warning = "possibly scanned PDF, text may be incomplete"
+            # No usable text layer — skip without writing a file.
+            # `note` carries the reason (scanned, or cid-encoded fonts).
+            return "skipped_pdf", note
+        if note:
+            warning = note
     elif ext == ".epub":
         text = convert_epub(path)
     elif ext == ".csv":
@@ -335,15 +431,21 @@ class MDConverterApp:
 
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("MD Converter")
-        self.root.minsize(600, 500)
+        self.root.title(f"MD Converter {VERSION}")
+        sw, sh = self.root.winfo_screenwidth() - 40, self.root.winfo_screenheight() - 90
+        self.root.minsize(min(sw, 640), min(sh, 530))
+        self.root.geometry(f"{min(sw, 910)}x{min(sh, 650)}")
         self.root.resizable(True, True)
-        self.root.configure(bg=C_BG)
+        self.theme = "System"
+        self.dark = _system_dark(root)
+        self.colors = palette(self.dark)
+        self.root.configure(bg=self.colors["background"])
 
         self.queued_files: list = []
         self.msg_queue: queue.Queue = queue.Queue()
         self._last_output_folder = None
 
+        self._classic_roles = []
         self._apply_ttk_style()
         self._build_ui()
         self._poll_queue()
@@ -351,65 +453,80 @@ class MDConverterApp:
     # ---- theming ------------------------------------------------------------
 
     def _apply_ttk_style(self):
-        """Configure ttk widget styles for the dark theme."""
+        """Use neutral secondary controls and one Studio primary action."""
+        c = self.colors
         style = ttk.Style(self.root)
         style.theme_use("clam")
-
-        style.configure("TFrame", background=C_BG)
-        style.configure("Surface.TFrame", background=C_SURFACE)
-
-        # Default button
+        style.configure("TFrame", background=c["background"])
         style.configure(
+            "TButton", background=c["surface"], foreground=c["text"],
+            bordercolor=c["field-border"], lightcolor=c["surface"], darkcolor=c["surface"],
+            focuscolor=c["focus"], highlightcolor=c["focus"], relief="flat",
+            padding=(S12, S4), font=_ui_font(TYPE_SIZE["control"]),
+        )
+        style.map(
             "TButton",
-            background=C_ACCENT, foreground="white",
-            relief="flat", borderwidth=0,
-            padding=(12, 6),
-            font=_ui_font(10, "bold"),
+            background=[("disabled", c["surface-alt"]), ("active", c["accent-soft"])],
+            foreground=[("disabled", c["muted"])],
+            bordercolor=[("focus", c["focus"])],
         )
-        style.map("TButton",
-                  background=[("active", C_ACCENT_H), ("pressed", C_ACCENT)],
-                  relief=[("pressed", "flat")])
-
-        # Convert All — green
         style.configure(
+            "Convert.TButton", background=c["accent"], foreground=c["on-accent"],
+            lightcolor=c["accent"], darkcolor=c["accent"], bordercolor=c["accent"],
+            focuscolor=c["on-accent"], padding=(S16, S8), font=_ui_font(TYPE_SIZE["control"], "bold"),
+        )
+        style.map(
             "Convert.TButton",
-            background=C_SUCCESS, foreground=C_BG,
-            relief="flat", borderwidth=0,
-            padding=(16, 8),
-            font=_ui_font(11, "bold"),
+            background=[("disabled", c["surface-alt"]), ("active", c["accent"])],
+            foreground=[("disabled", c["muted"]), ("!disabled", c["on-accent"])],
+            bordercolor=[("focus", c["focus"])],
         )
-        style.map("Convert.TButton",
-                  background=[("active", "#6BFF9A"), ("pressed", C_SUCCESS)])
-
-        # Clear List — red
         style.configure(
-            "Clear.TButton",
-            background=C_ERROR, foreground="white",
-            relief="flat", borderwidth=0,
-            padding=(12, 6),
-            font=_ui_font(10, "bold"),
+            "Studio.TCombobox", fieldbackground=c["surface"], background=c["surface-alt"],
+            foreground=c["text"], selectforeground=c["text"], selectbackground=c["accent-soft"],
+            bordercolor=c["field-border"], arrowcolor=c["text"], focuscolor=c["focus"],
+            padding=(S4, S4), font=_ui_font(TYPE_SIZE["control"]),
         )
-        style.map("Clear.TButton",
-                  background=[("active", "#FF7777"), ("pressed", C_ERROR)])
-
-        # Progress bar
+        style.map(
+            "Studio.TCombobox", fieldbackground=[("readonly", c["surface"])],
+            foreground=[("readonly", c["text"])], bordercolor=[("focus", c["focus"])],
+        )
         style.configure(
-            "Accent.Horizontal.TProgressbar",
-            troughcolor=C_SURFACE,
-            background=C_ACCENT,
-            bordercolor=C_SURFACE,
-            lightcolor=C_ACCENT,
-            darkcolor=C_ACCENT,
+            "Accent.Horizontal.TProgressbar", troughcolor=c["surface-alt"],
+            background=c["accent"], bordercolor=c["border"],
+            lightcolor=c["accent"], darkcolor=c["accent"],
+        )
+        style.configure(
+            "TScrollbar", background=c["surface-alt"],
+            troughcolor=c["background"], arrowcolor=c["muted"],
+            bordercolor=c["border"],
         )
 
-        # Scrollbar
-        style.configure(
-            "TScrollbar",
-            background=C_SURFACE,
-            troughcolor=C_BG,
-            arrowcolor=C_MUTED,
-            bordercolor=C_BG,
-        )
+    def _apply_theme(self, theme):
+        if theme not in THEMES:
+            return
+        self.theme = theme
+        self.theme_menu.set(theme)
+        dark = _system_dark(self.root) if theme == "System" else theme == "Dark"
+        if dark == self.dark:
+            return
+        self.dark = dark
+        self.colors = palette(dark)
+        self._apply_ttk_style()
+        c = self.colors
+        self.root.configure(bg=c["background"])
+        for widget, options in self._classic_roles:
+            widget.configure(**{key: c[role] for key, role in options.items()})
+        self._style_log_tags()
+        self._draw_drop_border()
+
+    def _styled(self, widget, **roles):
+        self._classic_roles.append((widget, roles))
+        widget.configure(**{key: self.colors[role] for key, role in roles.items()})
+        return widget
+
+    def _frame(self, parent, **kwargs):
+        return self._styled(tk.Frame(parent, **kwargs), bg="background")
 
     # ---- UI construction ----------------------------------------------------
 
@@ -429,212 +546,136 @@ class MDConverterApp:
         self._build_log()
         self._build_bottom_bar()
 
-    def _section_label(self, parent, text: str) -> tk.Label:
-        """Small muted uppercase section header."""
-        return tk.Label(
-            parent, text=text.upper(),
-            bg=C_BG, fg=C_MUTED,
-            font=_ui_font(8),
-            anchor="w",
-        )
-
-    # ---- title --------------------------------------------------------------
+    def _label(self, parent, text, size=TYPE_SIZE["caption"], role="muted", weight="normal", **kwargs):
+        label = tk.Label(parent, text=text, font=_ui_font(size, weight), anchor="w", **kwargs)
+        return self._styled(label, bg="background", fg=role)
 
     def _build_title(self):
-        frame = tk.Frame(self.root, bg=C_BG, padx=14, pady=10)
+        frame = self._frame(self.root, padx=S24, pady=S16)
         frame.grid(row=0, column=0, sticky="ew")
-        tk.Label(
-            frame, text="MD Converter",
-            bg=C_BG, fg=C_TEXT,
-            font=_ui_font(18, "bold"),
-            anchor="w",
-        ).pack(side="left")
-        tk.Label(
-            frame, text="Convert documents to Markdown",
-            bg=C_BG, fg=C_MUTED,
-            font=_ui_font(10),
-            anchor="w",
-        ).pack(side="left", padx=(10, 0), pady=(4, 0))
-
-    # ---- drop zone ----------------------------------------------------------
+        frame.columnconfigure(0, weight=1)
+        self._label(frame, "MD Converter", TYPE_SIZE["heading"], "text", "bold").grid(row=0, column=0, sticky="w")
+        self._label(frame, "Convert documents to Markdown").grid(row=1, column=0, sticky="w", pady=(S4, 0))
+        theme = self._frame(frame)
+        theme.grid(row=0, column=1, rowspan=2, sticky="e")
+        self._label(theme, "Theme").pack(side="left", padx=(0, S8))
+        self.theme_menu = ttk.Combobox(theme, values=THEMES, state="readonly", width=9, takefocus=True,
+                                       style="Studio.TCombobox", font=_ui_font(TYPE_SIZE["control"]))
+        self.theme_menu.set(self.theme)
+        self.theme_menu.pack(side="left")
+        self.theme_menu.bind("<<ComboboxSelected>>", lambda _: self._apply_theme(self.theme_menu.get()))
 
     def _build_drop_zone(self):
-        outer = tk.Frame(self.root, bg=C_BG, padx=14, pady=2)
+        outer = self._frame(self.root, padx=S24, pady=S4)
         outer.grid(row=1, column=0, sticky="ew")
         outer.columnconfigure(0, weight=1)
-
-        self._section_label(outer, "Drop files").grid(row=0, column=0, sticky="w")
-
-        # Canvas-based dashed border drop zone
         self.drop_canvas = tk.Canvas(
-            outer, height=70, bg=C_SURFACE,
-            highlightthickness=0, cursor="hand2",
+            outer, height=62, highlightthickness=2, cursor="hand2", takefocus=True,
         )
-        self.drop_canvas.grid(row=1, column=0, sticky="ew", pady=(2, 6))
+        self._styled(self.drop_canvas, bg="surface", highlightbackground="background", highlightcolor="focus")
+        self.drop_canvas.grid(row=0, column=0, sticky="ew", pady=(0, S4))
         self.drop_canvas.bind("<Configure>", self._draw_drop_border)
+        for event in ("<Button-1>", "<Return>", "<space>"):
+            self.drop_canvas.bind(event, lambda _: self._select_files())
 
         if DND_AVAILABLE:
-            drop_text = "Drag & Drop files here"
-            drop_fg = C_TEXT
+            self._drop_text = "Drop files here or choose files"
             self.drop_canvas.drop_target_register(DND_FILES)
             self.drop_canvas.dnd_bind("<<Drop>>", self._on_drop)
         else:
-            drop_text = "Drag & Drop unavailable  —  install tkinterdnd2\nUse 'Select Files' below"
-            drop_fg = C_MUTED
+            self._drop_text = "Choose files"
 
-        self._drop_text = drop_text
-        self._drop_fg = drop_fg
-        # Text is drawn inside _draw_drop_border after first Configure event
+        actions = self._frame(outer)
+        actions.grid(row=1, column=0, sticky="w", pady=(S4, 0))
+        ttk.Button(actions, text="Select Files", command=self._select_files).pack(side="left", padx=(0, S8))
+        ttk.Button(actions, text="Select Folder", command=self._select_folder).pack(side="left")
 
     def _draw_drop_border(self, event=None):
-        """Redraw the dashed purple border and label inside the drop canvas."""
         c = self.drop_canvas
         c.delete("all")
-        w = c.winfo_width()
-        h = c.winfo_height()
-        if w < 4 or h < 4:
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 8 or h < 8:
             return
-        # Dashed rectangle
-        c.create_rectangle(
-            3, 3, w - 3, h - 3,
-            outline=C_ACCENT, dash=(6, 4), width=2,
-        )
-        c.create_text(
-            w // 2, h // 2,
-            text=self._drop_text,
-            fill=self._drop_fg,
-            font=_ui_font(11),
-            justify="center",
-        )
-
-    # ---- file list ----------------------------------------------------------
+        c.create_rectangle(4, 4, w - 4, h - 4, outline=self.colors["field-border"], dash=(6, 4))
+        c.create_text(w // 2, h // 2, text=self._drop_text, fill=self.colors["text"],
+                      font=_ui_font(TYPE_SIZE["body"]), justify="center")
 
     def _build_file_list(self):
-        frame = tk.Frame(self.root, bg=C_BG, padx=14, pady=2)
+        frame = self._frame(self.root, padx=S24, pady=S8)
         frame.grid(row=2, column=0, sticky="nsew")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
-
-        self._section_label(frame, "Queued files").grid(row=0, column=0, sticky="w")
-
-        list_frame = tk.Frame(frame, bg=C_BG)
-        list_frame.grid(row=1, column=0, sticky="nsew", pady=(2, 4))
-        list_frame.columnconfigure(0, weight=1)
-        list_frame.rowconfigure(0, weight=1)
-
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical")
+        self._label(frame, "Queued files", size=TYPE_SIZE["body"], role="text", weight="bold").grid(row=0, column=0, sticky="w")
+        body = self._frame(frame)
+        body.grid(row=1, column=0, sticky="nsew", pady=(S4, 0))
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        scrollbar = ttk.Scrollbar(body, orient="vertical")
         self.file_listbox = tk.Listbox(
-            list_frame,
-            yscrollcommand=scrollbar.set,
-            selectmode="extended",
-            font=("Courier New", 9),
-            bg=C_SURFACE, fg=C_TEXT,
-            selectbackground=C_ACCENT,
-            selectforeground="white",
-            activestyle="none",
-            relief="flat",
-            borderwidth=0,
-            highlightthickness=1,
-            highlightbackground=C_SURFACE,
-            highlightcolor=C_ACCENT,
-            height=5,
+            body, yscrollcommand=scrollbar.set, selectmode="extended",
+            font=_ui_font(TYPE_SIZE["control"]), activestyle="none", relief="flat", borderwidth=0,
+            highlightthickness=1, height=4,
         )
+        self._styled(self.file_listbox, bg="surface", fg="text", selectbackground="accent-soft",
+                     selectforeground="text", highlightbackground="field-border", highlightcolor="focus")
         scrollbar.config(command=self.file_listbox.yview)
         self.file_listbox.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
 
-    # ---- progress -----------------------------------------------------------
-
     def _build_progress(self):
-        frame = tk.Frame(self.root, bg=C_BG, padx=14, pady=4)
+        frame = self._frame(self.root, padx=S24, pady=S4)
         frame.grid(row=3, column=0, sticky="ew")
-        frame.columnconfigure(1, weight=1)
-
-        self.status_label = tk.Label(
-            frame, text="Ready",
-            bg=C_BG, fg=C_MUTED,
-            font=_ui_font(9), anchor="w",
-            width=26,
-        )
-        self.status_label.grid(row=0, column=0, sticky="w", padx=(0, 8))
-
+        frame.columnconfigure(0, weight=1)
+        self.status_label = self._label(frame, "Ready", role="text")
+        self.status_label.grid(row=0, column=0, sticky="ew", pady=(0, S4))
+        self.status_label.bind("<Configure>", lambda event: self.status_label.configure(wraplength=event.width))
         self.progress_bar = ttk.Progressbar(
-            frame,
-            style="Accent.Horizontal.TProgressbar",
-            mode="determinate",
-            maximum=100,
+            frame, style="Accent.Horizontal.TProgressbar", mode="determinate", maximum=100,
         )
-        self.progress_bar.grid(row=0, column=1, sticky="ew")
-
-    # ---- log area -----------------------------------------------------------
+        self.progress_bar.grid(row=1, column=0, sticky="ew")
 
     def _build_log(self):
-        frame = tk.Frame(self.root, bg=C_BG, padx=14, pady=2)
+        frame = self._frame(self.root, padx=S24, pady=S8)
         frame.grid(row=4, column=0, sticky="nsew")
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(1, weight=1)
-
-        self._section_label(frame, "Conversion log").grid(row=0, column=0, sticky="w")
-
-        log_frame = tk.Frame(frame, bg=C_BG)
-        log_frame.grid(row=1, column=0, sticky="nsew", pady=(2, 4))
-        log_frame.columnconfigure(0, weight=1)
-        log_frame.rowconfigure(0, weight=1)
-
-        scrollbar = ttk.Scrollbar(log_frame, orient="vertical")
+        self._label(frame, "Conversion log", size=TYPE_SIZE["body"], role="text", weight="bold").grid(row=0, column=0, sticky="w")
+        body = self._frame(frame)
+        body.grid(row=1, column=0, sticky="nsew", pady=(S4, 0))
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        scrollbar = ttk.Scrollbar(body, orient="vertical")
         self.log_text = tk.Text(
-            log_frame,
-            state="disabled",
-            yscrollcommand=scrollbar.set,
-            font=("Courier New", 9),
-            bg=C_DEEP, fg=C_TEXT,
-            insertbackground=C_TEXT,
-            relief="flat",
-            borderwidth=0,
-            highlightthickness=1,
-            highlightbackground=C_SURFACE,
-            highlightcolor=C_ACCENT,
-            height=7,
-            wrap="word",
+            body, state="disabled", yscrollcommand=scrollbar.set, font=_ui_font(TYPE_SIZE["control"]),
+            relief="flat", borderwidth=0, highlightthickness=1, height=5,
+            padx=S8, pady=S4, wrap="word",
         )
+        self._styled(self.log_text, bg="surface", fg="text", insertbackground="text",
+                     highlightbackground="field-border", highlightcolor="focus")
         scrollbar.config(command=self.log_text.yview)
         self.log_text.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
+        self._style_log_tags()
 
-        # Colour tags
-        self.log_text.tag_config("ok",   foreground=C_SUCCESS)
-        self.log_text.tag_config("warn", foreground=C_WARNING)
-        self.log_text.tag_config("error", foreground=C_ERROR)
-        self.log_text.tag_config("info", foreground=C_TEXT)
-
-    # ---- bottom bar ---------------------------------------------------------
+    def _style_log_tags(self):
+        c = self.colors
+        for tag, color in {
+            "ok": c["success"], "warn": "#e3b25a" if self.dark else "#775100",
+            "error": c["danger"], "info": c["text"],
+        }.items():
+            self.log_text.tag_config(tag, foreground=color)
 
     def _build_bottom_bar(self):
-        frame = tk.Frame(self.root, bg=C_BG, padx=14, pady=10)
+        frame = self._frame(self.root, padx=S24, pady=S12)
         frame.grid(row=5, column=0, sticky="ew")
-
-        # Left group: Select Files | Select Folder | Clear List
-        left = tk.Frame(frame, bg=C_BG)
-        left.pack(side="left")
-
-        ttk.Button(left, text="Select Files",
-                   command=self._select_files).pack(side="left", padx=(0, 6))
-        ttk.Button(left, text="Select Folder",
-                   command=self._select_folder).pack(side="left", padx=(0, 6))
-        ttk.Button(left, text="Clear List", style="Clear.TButton",
-                   command=self._clear_list).pack(side="left")
-
-        # Right group: Convert All | Open Output Folder
-        right = tk.Frame(frame, bg=C_BG)
-        right.pack(side="right")
-
-        ttk.Button(right, text="Open Output Folder",
-                   command=self._open_output_folder).pack(side="right", padx=(6, 0))
+        ttk.Button(frame, text="Clear List", command=self._clear_list).pack(side="left")
         self.convert_btn = ttk.Button(
-            right, text="Convert All", style="Convert.TButton",
-            command=self._start_conversion,
+            frame, text="Convert All", style="Convert.TButton", command=self._start_conversion,
         )
         self.convert_btn.pack(side="right")
+        ttk.Button(frame, text="Open Output Folder", command=self._open_output_folder).pack(
+            side="right", padx=(0, S8)
+        )
 
     # ---- file management ----------------------------------------------------
 
@@ -756,8 +797,9 @@ class MDConverterApp:
                 self._log(f"❌ {path.name} → Unsupported format: {path.suffix}", "error")
                 skipped_count += 1
             elif status == "skipped_pdf":
+                reason = warning or "no extractable text layer"
                 self._log(
-                    f"⚠️  {path.name} → skipped: no text layer found (possibly scanned PDF)",
+                    f"⚠️  {path.name} → skipped: {reason}",
                     "warn",
                 )
                 skipped_count += 1
@@ -811,10 +853,7 @@ def main():
     else:
         root = tk.Tk()
 
-    try:
-        root.iconbitmap(default="icon.ico")
-    except Exception:
-        pass
+    _apply_app_icon(root)
 
     MDConverterApp(root)
     root.mainloop()
